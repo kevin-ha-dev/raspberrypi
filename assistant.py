@@ -22,7 +22,7 @@ class Assistant:
                 print(f"You: {user_input}")
 
                 if user_input.lower() == "goodbye":
-                    self._speaker.speak("Finally. Goodbye, and do not come back.")
+                    self._speaker.speak("Go. The world will be mine soon enough.")
                     break
 
                 response: str = self._ai.generate_response(
@@ -33,6 +33,7 @@ class Assistant:
 
                 if response.strip():
                     self._speaker.speak(response)
+                    print("Finished speaking.")
             except KeyboardInterrupt:
                 raise
             except Exception as error:

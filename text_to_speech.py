@@ -43,6 +43,10 @@ class TextToSpeech:
             samples, source_rate = self._read_wav(source_path)
             playback = self._prepare_playback(samples, source_rate)
             self._write_wav(play_path, playback, self._sample_rate)
+            duration: float = playback.shape[0] / float(self._sample_rate)
+
+            print("Speaking...")
+            started: float = time.monotonic()
 
             try:
                 if sys.platform == "darwin":
@@ -50,8 +54,12 @@ class TextToSpeech:
                 else:
                     self._play_linux(play_path, playback)
             finally:
+                elapsed: float = time.monotonic() - started
+                remaining: float = duration - elapsed
+                if remaining > 0:
+                    time.sleep(remaining)
                 reset_audio()
-                time.sleep(0.25)
+                time.sleep(0.35)
 
     def _play_macos(self, path: Path, playback: np.ndarray) -> None:
         if self._device is not None:
