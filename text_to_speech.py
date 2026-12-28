@@ -9,34 +9,56 @@ import numpy as np
 import sounddevice as sd
 from piper import PiperVoice
 
+from audio_utils import resample_int16
+
 
 class TextToSpeech:
     def __init__(self, model_path: str) -> None:
         self._voice: PiperVoice = PiperVoice.load(model_path)
         self._device: int | None = self._output_device()
-        device_name = (
-            sd.query_devices(self._device)["name"]
+        device_info = (
+            sd.query_devices(self._device)
             if self._device is not None
-            else "default output"
+            else sd.query_devices(kind="output")
         )
-        print(f"Speaker: {device_name}")
+        self._channels: int = 1 if int(device_info["max_output_channels"]) == 1 else 2
+        self._sample_rate: int = self._output_sample_rate(device_info)
+        print(
+            f"Speaker: {device_info['name']} "
+            f"({self._sample_rate} Hz, {self._channels} ch)"
+        )
 
         if sys.platform != "darwin":
             self._unmute_linux_outputs()
 
     def speak(self, text: str) -> None:
         with TemporaryDirectory() as directory:
-            path: Path = Path(directory) / "response.wav"
+            source_path: Path = Path(directory) / "response.wav"
+            play_path: Path = Path(directory) / "play.wav"
 
-            with wave.open(str(path), "wb") as audio:
+            with wave.open(str(source_path), "wb") as audio:
                 self._voice.synthesize_wav(text, audio)
 
-            try:
-                self._play_with_sounddevice(path)
-            except Exception as sounddevice_error:
-                self._play_with_system_player(path, sounddevice_error)
+            samples, source_rate = self._read_wav(source_path)
+            samples = resample_int16(
+                samples,
+                source_rate,
+                self._sample_rate
+            )
+            playback = self._match_channels(samples)
+            self._write_wav(play_path, playback, self._sample_rate)
 
-    def _play_with_sounddevice(self, path: Path) -> None:
+            try:
+                sd.play(
+                    playback,
+                    samplerate=self._sample_rate,
+                    device=self._device
+                )
+                sd.wait()
+            except Exception as sounddevice_error:
+                self._play_with_system_player(play_path, sounddevice_error)
+
+    def _read_wav(self, path: Path) -> tuple[np.ndarray, int]:
         with wave.open(str(path), "rb") as audio:
             sample_rate: int = audio.getframerate()
             channels: int = audio.getnchannels()
@@ -45,14 +67,52 @@ class TextToSpeech:
         samples = np.frombuffer(frames, dtype=np.int16)
 
         if channels > 1:
-            samples = samples.reshape(-1, channels)
+            samples = samples.reshape(-1, channels)[:, 0]
 
-        sd.play(
-            samples,
-            samplerate=sample_rate,
-            device=self._device
-        )
-        sd.wait()
+        return samples, sample_rate
+
+    def _write_wav(
+        self,
+        path: Path,
+        samples: np.ndarray,
+        sample_rate: int
+    ) -> None:
+        channels: int = 1 if samples.ndim == 1 else samples.shape[1]
+
+        with wave.open(str(path), "wb") as audio:
+            audio.setnchannels(channels)
+            audio.setsampwidth(2)
+            audio.setframerate(sample_rate)
+            audio.writeframes(samples.astype(np.int16).tobytes())
+
+    def _match_channels(self, samples: np.ndarray) -> np.ndarray:
+        if self._channels == 1:
+            return samples
+
+        return np.column_stack((samples, samples))
+
+    def _output_sample_rate(self, device_info: dict) -> int:
+        candidate_rates = [
+            int(device_info["default_samplerate"]),
+            48000,
+            44100,
+            22050,
+            16000
+        ]
+
+        for rate in candidate_rates:
+            try:
+                sd.check_output_settings(
+                    device=self._device,
+                    channels=self._channels,
+                    dtype="int16",
+                    samplerate=rate
+                )
+                return rate
+            except Exception:
+                continue
+
+        return int(device_info["default_samplerate"])
 
     def _play_with_system_player(
         self,
@@ -67,6 +127,7 @@ class TextToSpeech:
             usb_device: str | None = self._linux_usb_playback_device()
             if usb_device is not None:
                 commands.append(["aplay", "-D", usb_device, str(path)])
+            commands.append(["pw-play", str(path)])
             commands.append(["aplay", str(path)])
 
         errors: list[str] = [f"sounddevice -> {sounddevice_error}"]
@@ -94,7 +155,8 @@ class TextToSpeech:
 
     def _output_device(self) -> int | None:
         devices = sd.query_devices()
-        fallback_index: int | None = None
+        usb_output_only: int | None = None
+        usb_any: int | None = None
 
         for index, device in enumerate(devices):
             if device["max_output_channels"] <= 0:
@@ -102,23 +164,19 @@ class TextToSpeech:
 
             name: str = str(device["name"]).lower()
 
-            if "usb" in name:
-                return index
+            if "usb" not in name:
+                continue
 
-            if fallback_index is None and not any(
-                token in name
-                for token in (
-                    "hdmi",
-                    "vc4",
-                    "headphone",
-                    "bcm2835",
-                    "macbook",
-                    "iphone"
-                )
-            ):
-                fallback_index = index
+            if usb_any is None:
+                usb_any = index
 
-        return fallback_index
+            if device["max_input_channels"] == 0 and usb_output_only is None:
+                usb_output_only = index
+
+        if usb_output_only is not None:
+            return usb_output_only
+
+        return usb_any
 
     def _linux_usb_playback_device(self) -> str | None:
         result = subprocess.run(
