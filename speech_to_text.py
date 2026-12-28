@@ -7,7 +7,7 @@ import numpy as np
 import sounddevice as sd
 from vosk import KaldiRecognizer, Model
 
-from audio_utils import boost_if_quiet, resample_int16, to_mono
+from audio_utils import boost_if_quiet, resample_int16, reset_audio, to_mono
 
 
 class SpeechToText:
@@ -31,6 +31,20 @@ class SpeechToText:
             self._unmute_linux_inputs()
 
     def listen(self) -> str:
+        last_error: Exception | None = None
+
+        for attempt in range(3):
+            try:
+                return self._listen_once()
+            except Exception as error:
+                last_error = error
+                print(f"Microphone error: {error}")
+                reset_audio()
+                self._refresh_input_device()
+
+        raise RuntimeError(f"Microphone failed after retries: {last_error}")
+
+    def _listen_once(self) -> str:
         recognizer = KaldiRecognizer(
             self._model,
             self._vosk_rate
@@ -69,6 +83,16 @@ class SpeechToText:
 
                     if text:
                         return text
+
+    def _refresh_input_device(self) -> None:
+        self._device = self._usb_input_device()
+        device_info = (
+            sd.query_devices(self._device)
+            if self._device is not None
+            else sd.query_devices(kind="input")
+        )
+        self._channels = 1 if int(device_info["max_input_channels"]) == 1 else 2
+        self._sample_rate = self._input_sample_rate(device_info)
 
     def _input_sample_rate(self, device_info: dict) -> int:
         candidate_rates = [

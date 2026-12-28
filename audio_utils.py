@@ -1,4 +1,5 @@
 import numpy as np
+import sounddevice as sd
 
 
 def resample_int16(
@@ -8,6 +9,10 @@ def resample_int16(
 ) -> np.ndarray:
     if source_rate == target_rate or samples.size == 0:
         return samples.astype(np.int16, copy=False)
+
+    if source_rate % target_rate == 0:
+        step: int = source_rate // target_rate
+        return samples[::step].astype(np.int16, copy=False)
 
     duration: float = samples.shape[0] / float(source_rate)
     target_length: int = max(1, int(round(duration * target_rate)))
@@ -51,3 +56,16 @@ def boost_if_quiet(samples: np.ndarray) -> np.ndarray:
     gain = min(8.0, 20000.0 / float(peak))
     boosted = samples.astype(np.float32) * gain
     return np.clip(boosted, -32768, 32767).astype(np.int16)
+
+
+def reset_audio() -> None:
+    try:
+        sd.stop()
+    except Exception:
+        pass
+
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception:
+        pass

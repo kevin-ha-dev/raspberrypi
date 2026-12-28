@@ -1,6 +1,7 @@
 import re
 import subprocess
 import sys
+import time
 import wave
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,7 +10,7 @@ import numpy as np
 import sounddevice as sd
 from piper import PiperVoice
 
-from audio_utils import resample_int16
+from audio_utils import resample_int16, reset_audio
 
 
 class TextToSpeech:
@@ -40,23 +41,54 @@ class TextToSpeech:
                 self._voice.synthesize_wav(text, audio)
 
             samples, source_rate = self._read_wav(source_path)
-            samples = resample_int16(
-                samples,
-                source_rate,
-                self._sample_rate
-            )
-            playback = self._match_channels(samples)
-            self._write_wav(play_path, playback, self._sample_rate)
+            last_error: Exception | None = None
+
+            for attempt in range(3):
+                playback = self._prepare_playback(samples, source_rate)
+                self._write_wav(play_path, playback, self._sample_rate)
+
+                try:
+                    self._play_with_sounddevice(playback)
+                    time.sleep(0.2)
+                    return
+                except Exception as sounddevice_error:
+                    last_error = sounddevice_error
+                    print(f"Speaker error: {sounddevice_error}")
+                    reset_audio()
+                    self._refresh_output_device()
 
             try:
-                sd.play(
-                    playback,
-                    samplerate=self._sample_rate,
-                    device=self._device
+                self._play_with_system_player(
+                    play_path,
+                    last_error or RuntimeError("sounddevice failed")
                 )
-                sd.wait()
-            except Exception as sounddevice_error:
-                self._play_with_system_player(play_path, sounddevice_error)
+                time.sleep(0.2)
+            except Exception:
+                reset_audio()
+                raise
+
+    def _prepare_playback(
+        self,
+        samples: np.ndarray,
+        source_rate: int
+    ) -> np.ndarray:
+        resampled = resample_int16(
+            samples,
+            source_rate,
+            self._sample_rate
+        )
+        return self._match_channels(resampled)
+
+    def _play_with_sounddevice(self, playback: np.ndarray) -> None:
+        with sd.OutputStream(
+            samplerate=self._sample_rate,
+            channels=self._channels,
+            dtype="int16",
+            device=self._device
+        ) as stream:
+            stream.write(playback)
+
+        sd.stop()
 
     def _read_wav(self, path: Path) -> tuple[np.ndarray, int]:
         with wave.open(str(path), "rb") as audio:
@@ -113,6 +145,16 @@ class TextToSpeech:
                 continue
 
         return int(device_info["default_samplerate"])
+
+    def _refresh_output_device(self) -> None:
+        self._device = self._output_device()
+        device_info = (
+            sd.query_devices(self._device)
+            if self._device is not None
+            else sd.query_devices(kind="output")
+        )
+        self._channels = 1 if int(device_info["max_output_channels"]) == 1 else 2
+        self._sample_rate = self._output_sample_rate(device_info)
 
     def _play_with_system_player(
         self,

@@ -16,18 +16,25 @@ class Assistant:
 
     def run(self) -> None:
         while True:
-            user_input: str = self._listener.listen()
+            try:
+                user_input: str = self._listener.listen()
 
-            print(f"You: {user_input}")
+                print(f"You: {user_input}")
 
-            if user_input.lower() == "goodbye":
-                self._speaker.speak("Finally. Goodbye, and do not come back.")
-                break
+                if user_input.lower() == "goodbye":
+                    self._speaker.speak("Finally. Goodbye, and do not come back.")
+                    break
 
-            response: str = self._ai.generate_response(
-                user_input
-            )
+                response: str = self._ai.generate_response(
+                    user_input
+                )
 
-            print(f"AI: {response}")
+                print(f"AI: {response}")
 
-            self._speaker.speak(response)
+                if response.strip():
+                    self._speaker.speak(response)
+            except KeyboardInterrupt:
+                raise
+            except Exception as error:
+                print(f"Error: {error}")
+                print("Listening again...")
