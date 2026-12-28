@@ -1,0 +1,4 @@
+vosk
+sounddevice
+requests
+piper-tts==1.4.1

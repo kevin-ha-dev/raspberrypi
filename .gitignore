@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+vosk-model-small-en-us-0.15/
+vosk-model-small-en-us-0.15.zip
+en_US-lessac-medium.onnx
+en_US-lessac-medium.onnx.json
