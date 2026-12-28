@@ -66,6 +66,18 @@ def rms_level(samples: np.ndarray) -> float:
     return float(np.sqrt(np.mean(values * values)))
 
 
+def soften_playback(samples: np.ndarray, sample_rate: int, volume: float = 0.55) -> np.ndarray:
+    if samples.size == 0:
+        return samples.astype(np.int16, copy=False)
+
+    softened = samples.astype(np.float32) * volume
+    fade_samples = min(samples.shape[0] // 4, max(1, int(sample_rate * 0.02)))
+    fade = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
+    softened[:fade_samples] *= fade
+    softened[-fade_samples:] *= fade[::-1]
+    return np.clip(softened, -32768, 32767).astype(np.int16)
+
+
 def reset_audio() -> None:
     try:
         sd.stop()

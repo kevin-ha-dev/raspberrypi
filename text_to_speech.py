@@ -10,7 +10,7 @@ import numpy as np
 import sounddevice as sd
 from piper import PiperVoice
 
-from audio_utils import resample_int16, reset_audio
+from audio_utils import resample_int16, reset_audio, soften_playback
 
 
 class TextToSpeech:
@@ -41,9 +41,10 @@ class TextToSpeech:
                 self._voice.synthesize_wav(text, audio)
 
             samples, source_rate = self._read_wav(source_path)
-            playback = self._prepare_playback(samples, source_rate)
-            self._write_wav(play_path, playback, self._sample_rate)
-            duration: float = playback.shape[0] / float(self._sample_rate)
+            samples = soften_playback(samples, source_rate)
+            playback = self._match_channels(samples)
+            self._write_wav(play_path, playback, source_rate)
+            duration: float = samples.shape[0] / float(source_rate)
 
             print("Speaking...")
             started: float = time.monotonic()
@@ -130,9 +131,26 @@ class TextToSpeech:
         return self._match_channels(resampled)
 
     def _play_with_sounddevice(self, playback: np.ndarray) -> None:
+        playback_rate = self._sample_rate
+        prepared = playback
+
+        try:
+            sd.check_output_settings(
+                device=self._device,
+                channels=self._channels,
+                dtype="int16",
+                samplerate=22050
+            )
+            playback_rate = 22050
+        except Exception:
+            mono = playback if playback.ndim == 1 else playback[:, 0]
+            prepared = self._match_channels(
+                resample_int16(mono, 22050, self._sample_rate)
+            )
+
         sd.play(
-            playback,
-            samplerate=self._sample_rate,
+            prepared,
+            samplerate=playback_rate,
             device=self._device
         )
         sd.wait()
