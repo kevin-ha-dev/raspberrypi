@@ -1,4 +1,5 @@
 import json
+import queue
 import re
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import numpy as np
 import sounddevice as sd
 from vosk import KaldiRecognizer, Model
 
-from audio_utils import boost_if_quiet, resample_int16, reset_audio, to_mono
+from audio_utils import boost_if_quiet, resample_int16, reset_audio, rms_level, to_mono
 
 
 class SpeechToText:
@@ -49,6 +50,12 @@ class SpeechToText:
             self._model,
             self._vosk_rate
         )
+        audio_queue: queue.Queue[bytes] = queue.Queue()
+        speech_started: bool = False
+        silent_chunks: int = 0
+
+        def callback(indata, frames, time_info, status) -> None:
+            audio_queue.put(bytes(indata))
 
         print("Listening...")
 
@@ -57,16 +64,16 @@ class SpeechToText:
             channels=self._channels,
             dtype="int16",
             device=self._device,
-            blocksize=4000
-        ) as stream:
-
+            blocksize=4000,
+            callback=callback
+        ):
             while True:
-                data, overflowed = stream.read(4000)
+                try:
+                    data = audio_queue.get(timeout=2.0)
+                except queue.Empty as error:
+                    raise RuntimeError("Microphone stopped sending audio") from error
 
-                if overflowed:
-                    continue
-
-                samples = np.frombuffer(bytes(data), dtype=np.int16)
+                samples = np.frombuffer(data, dtype=np.int16)
                 samples = to_mono(samples, self._channels)
                 samples = resample_int16(
                     samples,
@@ -75,14 +82,32 @@ class SpeechToText:
                 )
                 samples = boost_if_quiet(samples)
 
-                if recognizer.AcceptWaveform(samples.tobytes()):
-                    result: dict[str, str] = json.loads(
-                        recognizer.Result()
-                    )
-                    text: str = result.get("text", "").strip()
+                level: float = rms_level(samples)
+                if level >= 500:
+                    speech_started = True
+                    silent_chunks = 0
+                elif speech_started:
+                    silent_chunks += 1
 
+                if recognizer.AcceptWaveform(samples.tobytes()):
+                    text = self._result_text(recognizer.Result())
                     if text:
                         return text
+
+                if speech_started and silent_chunks >= 8:
+                    text = self._result_text(recognizer.FinalResult())
+                    if text:
+                        return text
+                    speech_started = False
+                    silent_chunks = 0
+                    recognizer = KaldiRecognizer(
+                        self._model,
+                        self._vosk_rate
+                    )
+
+    def _result_text(self, raw_result: str) -> str:
+        result: dict[str, str] = json.loads(raw_result)
+        return result.get("text", "").strip()
 
     def _refresh_input_device(self) -> None:
         self._device = self._usb_input_device()

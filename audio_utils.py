@@ -58,14 +58,16 @@ def boost_if_quiet(samples: np.ndarray) -> np.ndarray:
     return np.clip(boosted, -32768, 32767).astype(np.int16)
 
 
+def rms_level(samples: np.ndarray) -> float:
+    if samples.size == 0:
+        return 0.0
+
+    values = samples.astype(np.float32)
+    return float(np.sqrt(np.mean(values * values)))
+
+
 def reset_audio() -> None:
     try:
         sd.stop()
-    except Exception:
-        pass
-
-    try:
-        sd._terminate()
-        sd._initialize()
     except Exception:
         pass

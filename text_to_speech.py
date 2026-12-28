@@ -41,31 +41,73 @@ class TextToSpeech:
                 self._voice.synthesize_wav(text, audio)
 
             samples, source_rate = self._read_wav(source_path)
-            last_error: Exception | None = None
-
-            for attempt in range(3):
-                playback = self._prepare_playback(samples, source_rate)
-                self._write_wav(play_path, playback, self._sample_rate)
-
-                try:
-                    self._play_with_sounddevice(playback)
-                    time.sleep(0.2)
-                    return
-                except Exception as sounddevice_error:
-                    last_error = sounddevice_error
-                    print(f"Speaker error: {sounddevice_error}")
-                    reset_audio()
-                    self._refresh_output_device()
+            playback = self._prepare_playback(samples, source_rate)
+            self._write_wav(play_path, playback, self._sample_rate)
 
             try:
-                self._play_with_system_player(
-                    play_path,
-                    last_error or RuntimeError("sounddevice failed")
-                )
-                time.sleep(0.2)
-            except Exception:
+                if sys.platform == "darwin":
+                    self._play_macos(play_path, playback)
+                else:
+                    self._play_linux(play_path, playback)
+            finally:
                 reset_audio()
-                raise
+                time.sleep(0.25)
+
+    def _play_macos(self, path: Path, playback: np.ndarray) -> None:
+        if self._device is not None:
+            self._play_with_sounddevice(playback)
+            return
+
+        result = subprocess.run(
+            ["afplay", str(path)],
+            check=False,
+            capture_output=True,
+            text=True
+        )
+
+        if result.returncode == 0:
+            return
+
+        self._play_with_sounddevice(playback)
+
+    def _play_linux(self, path: Path, playback: np.ndarray) -> None:
+        commands: list[list[str]] = []
+        usb_device: str | None = self._linux_usb_playback_device()
+
+        if usb_device is not None:
+            commands.append(["aplay", "-D", usb_device, str(path)])
+
+        commands.append(["pw-play", str(path)])
+        commands.append(["aplay", str(path)])
+
+        errors: list[str] = []
+
+        for command in commands:
+            result = subprocess.run(
+                command,
+                check=False,
+                capture_output=True,
+                text=True
+            )
+
+            if result.returncode == 0:
+                return
+
+            detail: str = (result.stderr or result.stdout or "").strip()
+            errors.append(
+                f"{' '.join(command)} -> {detail or result.returncode}"
+            )
+
+        try:
+            self._play_with_sounddevice(playback)
+            return
+        except Exception as error:
+            errors.append(f"sounddevice -> {error}")
+
+        raise RuntimeError(
+            "Could not play audio through the speaker.\n"
+            + "\n".join(errors)
+        )
 
     def _prepare_playback(
         self,
@@ -80,15 +122,12 @@ class TextToSpeech:
         return self._match_channels(resampled)
 
     def _play_with_sounddevice(self, playback: np.ndarray) -> None:
-        with sd.OutputStream(
+        sd.play(
+            playback,
             samplerate=self._sample_rate,
-            channels=self._channels,
-            dtype="int16",
             device=self._device
-        ) as stream:
-            stream.write(playback)
-
-        sd.stop()
+        )
+        sd.wait()
 
     def _read_wav(self, path: Path) -> tuple[np.ndarray, int]:
         with wave.open(str(path), "rb") as audio:
@@ -115,13 +154,15 @@ class TextToSpeech:
             audio.setnchannels(channels)
             audio.setsampwidth(2)
             audio.setframerate(sample_rate)
-            audio.writeframes(samples.astype(np.int16).tobytes())
+            audio.writeframes(
+                np.ascontiguousarray(samples, dtype=np.int16).tobytes()
+            )
 
     def _match_channels(self, samples: np.ndarray) -> np.ndarray:
         if self._channels == 1:
             return samples
 
-        return np.column_stack((samples, samples))
+        return np.ascontiguousarray(np.column_stack((samples, samples)))
 
     def _output_sample_rate(self, device_info: dict) -> int:
         candidate_rates = [
@@ -145,55 +186,6 @@ class TextToSpeech:
                 continue
 
         return int(device_info["default_samplerate"])
-
-    def _refresh_output_device(self) -> None:
-        self._device = self._output_device()
-        device_info = (
-            sd.query_devices(self._device)
-            if self._device is not None
-            else sd.query_devices(kind="output")
-        )
-        self._channels = 1 if int(device_info["max_output_channels"]) == 1 else 2
-        self._sample_rate = self._output_sample_rate(device_info)
-
-    def _play_with_system_player(
-        self,
-        path: Path,
-        sounddevice_error: Exception
-    ) -> None:
-        commands: list[list[str]] = []
-
-        if sys.platform == "darwin":
-            commands.append(["afplay", str(path)])
-        else:
-            usb_device: str | None = self._linux_usb_playback_device()
-            if usb_device is not None:
-                commands.append(["aplay", "-D", usb_device, str(path)])
-            commands.append(["pw-play", str(path)])
-            commands.append(["aplay", str(path)])
-
-        errors: list[str] = [f"sounddevice -> {sounddevice_error}"]
-
-        for command in commands:
-            result = subprocess.run(
-                command,
-                check=False,
-                capture_output=True,
-                text=True
-            )
-
-            if result.returncode == 0:
-                return
-
-            detail: str = (result.stderr or result.stdout or "").strip()
-            errors.append(
-                f"{' '.join(command)} -> {detail or result.returncode}"
-            )
-
-        raise RuntimeError(
-            "Could not play audio through the speaker.\n"
-            + "\n".join(errors)
-        )
 
     def _output_device(self) -> int | None:
         devices = sd.query_devices()
