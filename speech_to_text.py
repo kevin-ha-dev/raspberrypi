@@ -14,6 +14,7 @@ class SpeechToText:
             else sd.query_devices(kind="input")
         )
         self._sample_rate: int = int(device_info["default_samplerate"])
+        print(f"Microphone: {device_info['name']}")
 
     def listen(self) -> str:
         recognizer = KaldiRecognizer(
@@ -48,9 +49,21 @@ class SpeechToText:
     def _usb_input_device(self) -> int | None:
         devices = sd.query_devices()
 
+        fallback_index: int | None = None
+
         for index, device in enumerate(devices):
+            if device["max_input_channels"] <= 0:
+                continue
+
             name: str = str(device["name"]).lower()
-            if device["max_input_channels"] > 0 and "usb" in name:
+
+            if "usb" in name:
                 return index
 
-        return None
+            if fallback_index is None and not any(
+                token in name
+                for token in ("macbook", "iphone", "bcm2835")
+            ):
+                fallback_index = index
+
+        return fallback_index

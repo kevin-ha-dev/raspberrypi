@@ -1,17 +1,28 @@
 import re
-import shutil
 import subprocess
 import sys
 import wave
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
+import sounddevice as sd
 from piper import PiperVoice
 
 
 class TextToSpeech:
     def __init__(self, model_path: str) -> None:
         self._voice: PiperVoice = PiperVoice.load(model_path)
+        self._device: int | None = self._output_device()
+        device_name = (
+            sd.query_devices(self._device)["name"]
+            if self._device is not None
+            else "default output"
+        )
+        print(f"Speaker: {device_name}")
+
+        if sys.platform != "darwin":
+            self._unmute_linux_outputs()
 
     def speak(self, text: str) -> None:
         with TemporaryDirectory() as directory:
@@ -20,12 +31,47 @@ class TextToSpeech:
             with wave.open(str(path), "wb") as audio:
                 self._voice.synthesize_wav(text, audio)
 
-            self._play(path)
+            try:
+                self._play_with_sounddevice(path)
+            except Exception as sounddevice_error:
+                self._play_with_system_player(path, sounddevice_error)
 
-    def _play(self, path: Path) -> None:
-        errors: list[str] = []
+    def _play_with_sounddevice(self, path: Path) -> None:
+        with wave.open(str(path), "rb") as audio:
+            sample_rate: int = audio.getframerate()
+            channels: int = audio.getnchannels()
+            frames: bytes = audio.readframes(audio.getnframes())
 
-        for command in self._playback_commands(path):
+        samples = np.frombuffer(frames, dtype=np.int16)
+
+        if channels > 1:
+            samples = samples.reshape(-1, channels)
+
+        sd.play(
+            samples,
+            samplerate=sample_rate,
+            device=self._device
+        )
+        sd.wait()
+
+    def _play_with_system_player(
+        self,
+        path: Path,
+        sounddevice_error: Exception
+    ) -> None:
+        commands: list[list[str]] = []
+
+        if sys.platform == "darwin":
+            commands.append(["afplay", str(path)])
+        else:
+            usb_device: str | None = self._linux_usb_playback_device()
+            if usb_device is not None:
+                commands.append(["aplay", "-D", usb_device, str(path)])
+            commands.append(["aplay", str(path)])
+
+        errors: list[str] = [f"sounddevice -> {sounddevice_error}"]
+
+        for command in commands:
             result = subprocess.run(
                 command,
                 check=False,
@@ -46,21 +92,33 @@ class TextToSpeech:
             + "\n".join(errors)
         )
 
-    def _playback_commands(self, path: Path) -> list[list[str]]:
-        if sys.platform == "darwin":
-            return [["afplay", str(path)]]
+    def _output_device(self) -> int | None:
+        devices = sd.query_devices()
+        fallback_index: int | None = None
 
-        commands: list[list[str]] = []
-        usb_device: str | None = self._linux_usb_playback_device()
+        for index, device in enumerate(devices):
+            if device["max_output_channels"] <= 0:
+                continue
 
-        if usb_device is not None:
-            commands.append(["aplay", "-D", usb_device, str(path)])
+            name: str = str(device["name"]).lower()
 
-        if shutil.which("pw-play") is not None:
-            commands.append(["pw-play", str(path)])
+            if "usb" in name:
+                return index
 
-        commands.append(["aplay", str(path)])
-        return commands
+            if fallback_index is None and not any(
+                token in name
+                for token in (
+                    "hdmi",
+                    "vc4",
+                    "headphone",
+                    "bcm2835",
+                    "macbook",
+                    "iphone"
+                )
+            ):
+                fallback_index = index
+
+        return fallback_index
 
     def _linux_usb_playback_device(self) -> str | None:
         result = subprocess.run(
@@ -98,3 +156,30 @@ class TextToSpeech:
                 fallback_device = playback
 
         return fallback_device
+
+    def _unmute_linux_outputs(self) -> None:
+        result = subprocess.run(
+            ["aplay", "-l"],
+            check=False,
+            capture_output=True,
+            text=True
+        )
+
+        if result.returncode != 0:
+            return
+
+        cards: set[str] = set()
+
+        for line in result.stdout.splitlines():
+            match = re.search(r"card (\d+):", line)
+            if match is not None:
+                cards.add(match.group(1))
+
+        for card in cards:
+            for control in ("PCM", "Speaker", "Master", "Headphone"):
+                subprocess.run(
+                    ["amixer", "-c", card, "sset", control, "100%", "unmute"],
+                    check=False,
+                    capture_output=True,
+                    text=True
+                )
